@@ -19,7 +19,7 @@ from PyQt5.QtWidgets import (
     QPushButton,
 )
 
-from ..core.loaders import BlochLoader, I05Loader
+from ..core.loaders import AstridLoader, BlochLoader, I05Loader
 
 from ..models import FileStack
 from ..utils.config import Config
@@ -51,7 +51,7 @@ class MainWindow(QMainWindow):
         """
         super().__init__()
         self.config = config
-        self.loaders = [BlochLoader(), I05Loader()]  # data loaders
+        self.loaders = [AstridLoader(), BlochLoader(), I05Loader()]  # data loaders
         
         self._setup_ui()
         self._create_actions()

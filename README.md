@@ -11,8 +11,8 @@ A modern, interactive GUI application for analysing ARPES (Angle-Resolved Photoe
 ## Features
 
 ### Core Capabilities
-- **Multi-beamline support**: Load data from Diamond Light Source (I05) and MAX IV (Bloch)
-- **Multiple file formats**: `.nxs`, `.zip`, `.ibw`
+- **Multi-beamline support**: Load data from Diamond Light Source (I05), MAX IV  (Bloch), and ASTRID2 (SGM4)
+- **Multiple file formats**: `.nxs`, `.h5`, `.zip`, `.ibw`
 - **2D, 3D & 4D visualisation**: Single cuts and photon energy/deflector angle scans
 - **Interactive visualisation**: Real-time cursor tracking with live EDC/MDC updates
 - **Proces the data**: Convert to k-space, correct the Fermi level based on a reference measurent etc.
@@ -84,6 +84,7 @@ arpest
 
 #### Diamond Light Source - I05
 #### MAX IV - Bloch
+#### ASTRID2 - SGM4
 
 ## Roadmap
 
