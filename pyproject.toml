@@ -4,9 +4,9 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "arpest"
-version = "1.0.5"
+version = "1.0.6"
 description = "ARPES data analysis and visualization tool"
-authors = [{name = "Ola Kenjiforslund"}]
+authors = [{name = "Ola Kenji Forslund"}]
 readme = "README.md"
 requires-python = ">=3.7.13"
 license = {text = "MIT"}
