@@ -42,6 +42,13 @@ class I05Loader(BaseLoader):
     Supports .nxs (NeXus HDF5) files.
     """
 
+    _PHOTON_ENERGY_MOTORS = {
+        "energy",
+        "pgm_energy",
+        "photon_energy",
+        "photonenergy",
+    }
+
     @property
     def name(self) -> str:
         """Human-readable name."""
@@ -179,7 +186,7 @@ class I05Loader(BaseLoader):
                 
     def _extract_axes(
         self, infile: h5py.File, data: NDArray
-    ) -> tuple[NDArray, NDArray, NDArray]:
+    ) -> tuple[NDArray, NDArray, NDArray, bool]:
         """Extract axis arrays from HDF5 file."""
         # Get axis scale information
         is_photon_energy_scan = False
@@ -238,17 +245,51 @@ class I05Loader(BaseLoader):
         print(f"    DEBUG: Final assignment - xscale={len(xscale)}, yscale={len(yscale)}, zscale={len(zscale)}")
         return xscale, yscale, zscale, is_photon_energy_scan
 
-    def _extract_scan_axis(self, infile: h5py.File, data: NDArray) -> NDArray:
+    def _extract_scan_axis(
+        self, infile: h5py.File, data: NDArray
+    ) -> tuple[NDArray, bool]:
         """
         Extract scan axis from scan command.
         
         Parses the scan command to determine what was scanned (deflector angle, etc.)
         """
+        n_points = data.shape[0]
+
+        # Standard I05 photon-energy scans expose the acquired monochromator
+        # readback as the primary NeXus scan axis.  Prefer it to the requested
+        # start/stop/step values in the command, which may not exactly match
+        # the points reached by the scan.
+        monochromator_energy = infile.get("/entry1/instrument/monochromator/energy")
+        if monochromator_energy is not None:
+            try:
+                energy_values = np.asarray(
+                    monochromator_energy[()], dtype=float
+                ).reshape(-1)
+            except (TypeError, ValueError):
+                energy_values = np.asarray([], dtype=float)
+
+            primary = np.asarray(
+                monochromator_energy.attrs.get("primary", []), dtype=int
+            ).reshape(-1)
+            is_primary_axis = primary.size > 0 and bool(primary[0])
+            try:
+                command = self._read_hdf5_string(infile["/entry1/scan_command"])
+                command_tokens = command.split()
+                scan_motor = command_tokens[1].strip().lower()
+            except (KeyError, AttributeError, IndexError):
+                scan_motor = ""
+            is_energy_command = scan_motor in self._PHOTON_ENERGY_MOTORS
+
+            if (
+                energy_values.size == n_points
+                and np.all(np.isfinite(energy_values))
+                and (is_primary_axis or is_energy_command)
+            ):
+                return energy_values, True
+
         try:
             command = infile['entry1/scan_command'][()].decode("utf-8")
             print(f"    DEBUG: Scan command: {command}")
-            
-            n_points = data.shape[0]  # First dimension is scan dimension
             
             # Parse different scan types
             tokens = command.split()
@@ -288,8 +329,13 @@ class I05Loader(BaseLoader):
                 
                 if len(numbers) >= 3:
                     start, stop, step = numbers[:3]
+                    motor = tokens[1].strip().lower() if len(tokens) > 1 else ""
+                    is_photon_energy = motor in self._PHOTON_ENERGY_MOTORS
                     # Generate axis
-                    return np.arange(start, stop + 0.5 * step, step)[:n_points], False
+                    return (
+                        np.arange(start, stop + 0.5 * step, step)[:n_points],
+                        is_photon_energy,
+                    )
             
             # Fallback: create default scan axis
             print(f"    DEBUG: Could not parse scan command, using default")
@@ -299,7 +345,7 @@ class I05Loader(BaseLoader):
             print(f"    DEBUG: Error parsing scan command: {e}, using default")
             # Fallback: create default axis
             n_points = data.shape[0]
-            return np.arange(n_points, dtype=float)
+            return np.arange(n_points, dtype=float), False
 
     def _extract_angle_axis(self, infile: h5py.File, data: NDArray) -> NDArray:
         """
@@ -571,18 +617,26 @@ class I05Loader(BaseLoader):
         # That's: (0, 1, 2) -> (1, 0, 2)
         data = np.transpose(data, (1, 0, 2))#for polar and deflector scan
         if is_photon_energy_scan:
-            data = np.flip(data, axis = 1)        #for photo energy sacn
+            # Keep photon energy increasing.  Older scan_group files acquire
+            # in descending order, while standard ``scan energy`` files are
+            # commonly ascending.
+            if len(xscale) > 1 and xscale[0] > xscale[-1]:
+                data = np.flip(data, axis=1)
+                xscale = np.flip(xscale)
             x_axis_type = AxisType.PHOTON_ENERGY
-            xscale = np.flip(xscale)
+            x_axis_name = "Photon Energy"
+            x_axis_unit = "eV"
         else:
             x_axis_type = AxisType.ANGLE
+            x_axis_name = "Scan axis"
+            x_axis_unit = "a.u."
             
         return Dataset(
             x_axis=Axis(
                 values=xscale,
                 axis_type = x_axis_type,
-                name="Scan axis",
-                unit="a.u.",
+                name=x_axis_name,
+                unit=x_axis_unit,
             ),
             y_axis=Axis(
                 values=yscale,

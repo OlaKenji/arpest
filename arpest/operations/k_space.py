@@ -24,6 +24,31 @@ class KSpaceConversionMode(Enum):
             return "Photon-energy scan (kz mapping)"
         return "Unknown"
 
+
+class ReciprocalUnitMode(Enum):
+    """Display convention applied after conversion to physical Å⁻¹ coordinates."""
+
+    ANGSTROM_INVERSE = "angstrom_inverse"
+    RLU = "rlu_2pi"
+    PI_NORMALIZED = "pi_normalized"
+
+
+@dataclass(frozen=True)
+class CrystalReciprocalContext:
+    """Manual unit-cell and sample-orientation information."""
+
+    a: float
+    b: float
+    c: float
+    alpha: float = 90.0
+    beta: float = 90.0
+    gamma: float = 90.0
+    surface_normal: tuple[float, float, float] = (0.0, 0.0, 1.0)
+    slit_direction: tuple[float, float, float] = (1.0, 0.0, 0.0)
+    scan_direction: tuple[float, float, float] = (0.0, 1.0, 0.0)
+    unit_mode: ReciprocalUnitMode = ReciprocalUnitMode.ANGSTROM_INVERSE
+
+
 @dataclass
 class KSpaceConversionContext:
     mode: KSpaceConversionMode
@@ -32,6 +57,7 @@ class KSpaceConversionContext:
     inner_potential: float
     angle_offset_x: float
     angle_offset_y: float
+    crystal: CrystalReciprocalContext | None = None
 
 def determine_mode(dataset: Dataset) -> KSpaceConversionMode:#called from widget
     """Determine the conversion mode supported by the dataset."""
@@ -50,13 +76,137 @@ def convert_dataset(dataset: Dataset, context: KSpaceConversionContext) -> tuple
     """Convert dataset to k-space according to the provided context."""
     mode = context.mode
     if mode is KSpaceConversionMode.MAP_2D:
-        return _convert_2d_map(dataset, context)
-    if mode is KSpaceConversionMode.VOLUME_3D:
-        return _convert_3d_volume(dataset, context)
-    if mode is KSpaceConversionMode.PHOTON_SCAN:
-        return _convert_photon_scan(dataset, context)
+        converted, label = _convert_2d_map(dataset, context)
+    elif mode is KSpaceConversionMode.VOLUME_3D:
+        converted, label = _convert_3d_volume(dataset, context)
+    elif mode is KSpaceConversionMode.PHOTON_SCAN:
+        converted, label = _convert_photon_scan(dataset, context)
+    else:
+        raise ValueError("Unsupported conversion mode.")
 
-    raise ValueError("Unsupported conversion mode.")
+    crystal = context.crystal
+    if crystal is not None and crystal.unit_mode is not ReciprocalUnitMode.ANGSTROM_INVERSE:
+        converted = apply_reciprocal_units(converted, crystal)
+        convention = "r.l.u." if crystal.unit_mode is ReciprocalUnitMode.RLU else "π-normalized"
+        label = f"{label} ({convention})"
+    return converted, label
+
+
+def reciprocal_basis(crystal: CrystalReciprocalContext) -> np.ndarray:
+    """Return reciprocal basis vectors as columns in Å⁻¹, including 2π."""
+    lengths = np.asarray([crystal.a, crystal.b, crystal.c], dtype=float)
+    if np.any(~np.isfinite(lengths)) or np.any(lengths <= 0):
+        raise ValueError("Lattice constants a, b, and c must be positive.")
+    angles = np.asarray([crystal.alpha, crystal.beta, crystal.gamma], dtype=float)
+    if np.any(~np.isfinite(angles)) or np.any((angles <= 0) | (angles >= 180)):
+        raise ValueError("Cell angles α, β, and γ must lie between 0° and 180°.")
+
+    alpha, beta, gamma = np.deg2rad(angles)
+    sin_gamma = float(np.sin(gamma))
+    if abs(sin_gamma) < 1e-10:
+        raise ValueError("The selected cell angles form a singular lattice.")
+    a1 = np.array([crystal.a, 0.0, 0.0], dtype=float)
+    a2 = np.array([crystal.b * np.cos(gamma), crystal.b * sin_gamma, 0.0])
+    a3_x = crystal.c * np.cos(beta)
+    a3_y = crystal.c * (np.cos(alpha) - np.cos(beta) * np.cos(gamma)) / sin_gamma
+    a3_z_squared = crystal.c**2 - a3_x**2 - a3_y**2
+    if a3_z_squared <= 1e-12:
+        raise ValueError("The lattice parameters do not define a valid three-dimensional cell.")
+    direct_basis = np.column_stack(
+        (a1, a2, np.array([a3_x, a3_y, np.sqrt(a3_z_squared)]))
+    )
+    return 2.0 * np.pi * np.linalg.inv(direct_basis).T
+
+
+def reciprocal_direction_scale(
+    crystal: CrystalReciprocalContext,
+    direction: tuple[float, float, float],
+) -> float:
+    """Return |h a* + k b* + l c*| for a supplied reciprocal direction."""
+    indices = np.asarray(direction, dtype=float)
+    if indices.shape != (3,) or np.any(~np.isfinite(indices)) or np.linalg.norm(indices) == 0:
+        raise ValueError("Reciprocal directions must contain three finite, non-zero indices.")
+    scale = float(np.linalg.norm(reciprocal_basis(crystal) @ indices))
+    if not np.isfinite(scale) or scale <= 0:
+        raise ValueError("Could not determine the reciprocal scale for the selected direction.")
+    return scale
+
+
+def apply_reciprocal_units(dataset: Dataset, crystal: CrystalReciprocalContext) -> Dataset:
+    """Scale k-space axes from Å⁻¹ into the requested direction-specific units."""
+    if crystal.unit_mode is ReciprocalUnitMode.ANGSTROM_INVERSE:
+        return dataset.copy()
+
+    converted = dataset.copy()
+    direction_by_name = {
+        "k_x": crystal.scan_direction,
+        "k_y": crystal.slit_direction,
+        "k_z": crystal.surface_normal,
+    }
+    axes = (("x_axis", converted.x_axis), ("y_axis", converted.y_axis))
+    if converted.z_axis is not None:
+        axes += (("z_axis", converted.z_axis),)
+
+    original_axes: dict[str, dict] = {}
+    scales: dict[str, float] = {}
+    for attribute, axis in axes:
+        direction = direction_by_name.get(axis.name)
+        if direction is None or axis.axis_type not in (AxisType.K_PARALLEL, AxisType.K_PERPENDICULAR):
+            continue
+        full_scale = reciprocal_direction_scale(crystal, direction)
+        denominator = (
+            full_scale if crystal.unit_mode is ReciprocalUnitMode.RLU else 0.5 * full_scale
+        )
+        original_axes[attribute] = {
+            "name": axis.name,
+            "unit": axis.unit,
+            "values": np.asarray(axis.values, dtype=float).copy(),
+        }
+        scales[attribute] = denominator
+        setattr(
+            converted,
+            attribute,
+            Axis(
+                np.asarray(axis.values, dtype=float) / denominator,
+                axis.axis_type,
+                axis.name,
+                _reciprocal_unit_label(crystal.unit_mode, direction),
+            ),
+        )
+
+    if not original_axes:
+        raise ValueError("No converted k-space axes were available for reciprocal-unit scaling.")
+    converted.measurement.custom["reciprocal_units"] = {
+        "mode": crystal.unit_mode.value,
+        "cell": {
+            "a": crystal.a,
+            "b": crystal.b,
+            "c": crystal.c,
+            "alpha": crystal.alpha,
+            "beta": crystal.beta,
+            "gamma": crystal.gamma,
+        },
+        "surface_normal": tuple(crystal.surface_normal),
+        "slit_direction": tuple(crystal.slit_direction),
+        "scan_direction": tuple(crystal.scan_direction),
+        "axis_denominators_angstrom_inverse": scales,
+        "original_axes": original_axes,
+    }
+    converted.validate()
+    return converted
+
+
+def _reciprocal_unit_label(
+    mode: ReciprocalUnitMode,
+    direction: tuple[float, float, float],
+) -> str:
+    indices = np.asarray(direction, dtype=float)
+    nonzero = np.flatnonzero(np.abs(indices) > 1e-9)
+    if len(nonzero) == 1 and np.isclose(abs(indices[nonzero[0]]), 1.0):
+        lattice_name = ("a", "b", "c")[int(nonzero[0])]
+        return f"2π/{lattice_name}" if mode is ReciprocalUnitMode.RLU else f"π/{lattice_name}"
+    formatted = ",".join(f"{value:g}" for value in indices)
+    return f"G({formatted})" if mode is ReciprocalUnitMode.RLU else f"½G({formatted})"
 
 #2D
 def _convert_2d_map(dataset: Dataset, context: KSpaceConversionContext) -> tuple[Dataset, str]:

@@ -27,6 +27,7 @@ from ..core.loaders import BlochLoader, I05Loader
 from ..models import FileStack, Dataset, Axis, AxisType
 from ..operations import get_registered_operations
 from ..utils.config import Config
+from ..utils.colour_map import available_colour_maps
 from ..utils.cursor.cursor_manager import CursorState
 from ..utils.session import SessionTabState
 from .panels.analysis.panel import AnalysisPanel
@@ -78,6 +79,9 @@ class DatasetTab(QWidget):
         self.visual_stack: Optional[QStackedLayout] = None
         self.figure_container: Optional[QWidget] = None
         self.figure_container_layout: Optional[QVBoxLayout] = None
+        self.main_splitter: Optional[QSplitter] = None
+        self.display_widget: Optional[QWidget] = None
+        self.sidebar_widget: Optional[QWidget] = None
         self.meta_text: Optional[QLabel] = None
         self.data_text: Optional[QLabel] = None
         self.state_history: Optional[StateHistoryWidget] = None
@@ -97,8 +101,7 @@ class DatasetTab(QWidget):
         self._roi_enabled: list[bool] = []
         self.roi_controller = RoiController(self)
         
-        colours = ['arpest', 'RdYlBu_r', 'terrain','binary', 'binary_r'] + sorted(['RdBu_r','Spectral_r','bwr','coolwarm', 'twilight_shifted','twilight_shifted_r', 'PiYG', 'gist_ncar','gist_ncar_r', 'gist_stern','gnuplot2', 'hsv', 'hsv_r', 'magma', 'magma_r', 'seismic', 'seismic_r','turbo', 'turbo_r'])        
-        self.available_colormaps = colours
+        self.available_colormaps = available_colour_maps()
         self.current_colormap = self.available_colormaps[0]
         self._base_color_limits: tuple[Optional[float], Optional[float]] = (None, None)
         self._current_color_limits: tuple[Optional[float], Optional[float]] = (None, None)
@@ -152,6 +155,8 @@ class DatasetTab(QWidget):
         
         # Main horizontal layout
         main_layout = QHBoxLayout()
+        main_layout.setContentsMargins(0, 0, 0, 0)
+        main_layout.setSpacing(0)
         
         # Left side: Figure visualization
         left_widget = QWidget()
@@ -172,6 +177,8 @@ class DatasetTab(QWidget):
         left_layout.addLayout(self.visual_stack)
 
         left_widget.setLayout(left_layout)
+        left_widget.setMinimumWidth(420)
+        self.display_widget = left_widget
         self._display_file_stack(self.file_stacks[self.current_index])
         if self.visual_stack is not None and self.figure_container is not None:
             self.visual_stack.setCurrentWidget(self.figure_container)
@@ -181,7 +188,8 @@ class DatasetTab(QWidget):
         right_layout = QVBoxLayout()
         right_layout.setContentsMargins(0, 0, 0, 0)
         right_widget.setLayout(right_layout)
-        right_widget.setMaximumWidth(380)
+        right_widget.setMinimumWidth(320)
+        self.sidebar_widget = right_widget
 
         side_tabs = QTabWidget()
         side_tabs.setTabPosition(QTabWidget.North)
@@ -244,6 +252,7 @@ class DatasetTab(QWidget):
         # Operations tab
         operations_tab = QWidget()
         operations_layout = QVBoxLayout()
+        operations_layout.setContentsMargins(0, 0, 0, 0)
         operations_tab.setLayout(operations_layout)
 
         history_header = QHBoxLayout()
@@ -312,9 +321,15 @@ class DatasetTab(QWidget):
         splitter = QSplitter(Qt.Horizontal)
         splitter.addWidget(left_widget)
         splitter.addWidget(right_widget)
-        splitter.setStretchFactor(0, 4)  # Left side gets more space
+        splitter.setChildrenCollapsible(False)
+        splitter.setOpaqueResize(True)
+        splitter.setHandleWidth(8)
+        splitter.setStretchFactor(0, 2)
         splitter.setStretchFactor(1, 1)
-        
+        splitter.setSizes([1200, 600])
+        splitter.handle(1).setToolTip("Drag left or right to resize the control panel.")
+        self.main_splitter = splitter
+
         main_layout.addWidget(splitter)
         self.setLayout(main_layout)
 

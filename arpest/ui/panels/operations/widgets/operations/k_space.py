@@ -4,20 +4,26 @@ from __future__ import annotations
 
 from PyQt5.QtWidgets import (
     QDoubleSpinBox,
+    QComboBox,
     QFormLayout,
     QGroupBox,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QPushButton,
     QVBoxLayout,
+    QWidget,
 )
 
 from ......models import AxisType, Dataset
 from ......operations.k_space import (
+    CrystalReciprocalContext,
     KSpaceConversionContext,
     KSpaceConversionMode,
+    ReciprocalUnitMode,
     convert_dataset,
     determine_mode,
+    reciprocal_direction_scale,
 )
 from ......utils.cursor.cursor_manager import CursorState
 from .base import OperationWidget
@@ -77,6 +83,76 @@ class KSpaceOperationWidget(OperationWidget):
         params_group.setLayout(params_form)
         layout.addWidget(params_group)
 
+        crystal_group = QGroupBox("Crystal / reciprocal units")
+        crystal_layout = QVBoxLayout(crystal_group)
+        crystal_intro = QLabel(
+            "Optionally express converted momentum axes using manually supplied lattice and "
+            "sample-orientation information."
+        )
+        crystal_intro.setWordWrap(True)
+        crystal_layout.addWidget(crystal_intro)
+        unit_form = QFormLayout()
+        self.reciprocal_unit_combo = QComboBox()
+        self.reciprocal_unit_combo.addItem("Å⁻¹ (physical momentum)", ReciprocalUnitMode.ANGSTROM_INVERSE)
+        self.reciprocal_unit_combo.addItem("r.l.u. (full 2π reciprocal vector)", ReciprocalUnitMode.RLU)
+        self.reciprocal_unit_combo.addItem("π-normalized (half reciprocal vector)", ReciprocalUnitMode.PI_NORMALIZED)
+        unit_form.addRow("Output units:", self.reciprocal_unit_combo)
+        crystal_layout.addLayout(unit_form)
+
+        crystal_form = QFormLayout()
+
+        self.lattice_a_spin = self._lattice_spin()
+        self.lattice_b_spin = self._lattice_spin()
+        self.lattice_c_spin = self._lattice_spin()
+        crystal_form.addRow("a:", self.lattice_a_spin)
+        crystal_form.addRow("b:", self.lattice_b_spin)
+        crystal_form.addRow("c:", self.lattice_c_spin)
+
+        self.alpha_spin = self._cell_angle_spin()
+        self.beta_spin = self._cell_angle_spin()
+        self.gamma_spin = self._cell_angle_spin()
+        crystal_form.addRow("α:", self.alpha_spin)
+        crystal_form.addRow("β:", self.beta_spin)
+        crystal_form.addRow("γ:", self.gamma_spin)
+
+        self.surface_normal_edit = QLineEdit("0 0 1")
+        self.surface_normal_edit.setPlaceholderText("h k l")
+        crystal_form.addRow("Surface normal (h k l):", self.surface_normal_edit)
+        self.slit_direction_edit = QLineEdit("1 0 0")
+        self.slit_direction_edit.setPlaceholderText("h k l")
+        self.slit_direction_edit.setToolTip("Reciprocal direction represented by the converted k_y axis.")
+        crystal_form.addRow("Slit direction (h k l):", self.slit_direction_edit)
+        self.scan_direction_edit = QLineEdit("0 1 0")
+        self.scan_direction_edit.setPlaceholderText("h k l")
+        self.scan_direction_edit.setToolTip("Reciprocal direction represented by the converted k_x axis.")
+        crystal_form.addRow("Scan direction (h k l):", self.scan_direction_edit)
+
+        self.crystal_details_widget = QWidget()
+        self.crystal_details_widget.setLayout(crystal_form)
+        crystal_layout.addWidget(self.crystal_details_widget)
+        self.reciprocal_preview_label = QLabel("")
+        self.reciprocal_preview_label.setWordWrap(True)
+        self.reciprocal_preview_label.setStyleSheet("color: #555555;")
+        crystal_layout.addWidget(self.reciprocal_preview_label)
+        layout.addWidget(crystal_group)
+
+        self.reciprocal_unit_combo.currentIndexChanged.connect(self._on_reciprocal_units_changed)
+        for spin in (
+            self.lattice_a_spin,
+            self.lattice_b_spin,
+            self.lattice_c_spin,
+            self.alpha_spin,
+            self.beta_spin,
+            self.gamma_spin,
+        ):
+            spin.valueChanged.connect(self._update_reciprocal_preview)
+        for edit in (
+            self.surface_normal_edit,
+            self.slit_direction_edit,
+            self.scan_direction_edit,
+        ):
+            edit.textChanged.connect(self._update_reciprocal_preview)
+
         self.mode_hint_label = QLabel("Mode: waiting for dataset.")
         self.mode_hint_label.setWordWrap(True)
         layout.addWidget(self.mode_hint_label)
@@ -95,7 +171,84 @@ class KSpaceOperationWidget(OperationWidget):
         self.setLayout(layout)
         self._last_dataset_id: int | None = None
         self._current_mode: KSpaceConversionMode | None = None
+        self._on_reciprocal_units_changed()
         self._init_from_current_dataset()
+
+    @staticmethod
+    def _lattice_spin() -> QDoubleSpinBox:
+        spin = QDoubleSpinBox()
+        spin.setRange(0.001, 1000.0)
+        spin.setDecimals(6)
+        spin.setSuffix(" Å")
+        spin.setValue(1.0)
+        return spin
+
+    @staticmethod
+    def _cell_angle_spin() -> QDoubleSpinBox:
+        spin = QDoubleSpinBox()
+        spin.setRange(0.001, 179.999)
+        spin.setDecimals(4)
+        spin.setSuffix("°")
+        spin.setValue(90.0)
+        return spin
+
+    def _on_reciprocal_units_changed(self) -> None:
+        enabled = self.reciprocal_unit_combo.currentData() is not ReciprocalUnitMode.ANGSTROM_INVERSE
+        self.crystal_details_widget.setEnabled(enabled)
+        self._update_reciprocal_preview()
+
+    def _update_reciprocal_preview(self) -> None:
+        mode = self.reciprocal_unit_combo.currentData()
+        if mode is ReciprocalUnitMode.ANGSTROM_INVERSE:
+            self.reciprocal_preview_label.setText("Axes remain in physical Å⁻¹ coordinates.")
+            return
+        try:
+            crystal = self._build_crystal_context()
+            if crystal is None:
+                return
+            multiplier = 1.0 if mode is ReciprocalUnitMode.RLU else 0.5
+            slit = multiplier * reciprocal_direction_scale(crystal, crystal.slit_direction)
+            scan = multiplier * reciprocal_direction_scale(crystal, crystal.scan_direction)
+            normal = multiplier * reciprocal_direction_scale(crystal, crystal.surface_normal)
+        except ValueError as exc:
+            self.reciprocal_preview_label.setText(f"Invalid crystal information: {exc}")
+            return
+        self.reciprocal_preview_label.setText(
+            "Axis denominators: "
+            f"k_y ÷ {slit:.6g} Å⁻¹, "
+            f"k_x ÷ {scan:.6g} Å⁻¹, "
+            f"k_z ÷ {normal:.6g} Å⁻¹."
+        )
+
+    @staticmethod
+    def _parse_direction(text: str, label: str) -> tuple[float, float, float]:
+        values = text.replace(",", " ").split()
+        if len(values) != 3:
+            raise ValueError(f"{label} must contain exactly three indices (h k l).")
+        try:
+            direction = tuple(float(value) for value in values)
+        except ValueError as exc:
+            raise ValueError(f"{label} contains a non-numeric index.") from exc
+        if all(abs(value) < 1e-12 for value in direction):
+            raise ValueError(f"{label} cannot be 0 0 0.")
+        return direction
+
+    def _build_crystal_context(self) -> CrystalReciprocalContext | None:
+        mode = self.reciprocal_unit_combo.currentData()
+        if mode is ReciprocalUnitMode.ANGSTROM_INVERSE:
+            return None
+        return CrystalReciprocalContext(
+            a=self.lattice_a_spin.value(),
+            b=self.lattice_b_spin.value(),
+            c=self.lattice_c_spin.value(),
+            alpha=self.alpha_spin.value(),
+            beta=self.beta_spin.value(),
+            gamma=self.gamma_spin.value(),
+            surface_normal=self._parse_direction(self.surface_normal_edit.text(), "Surface normal"),
+            slit_direction=self._parse_direction(self.slit_direction_edit.text(), "Slit direction"),
+            scan_direction=self._parse_direction(self.scan_direction_edit.text(), "Scan direction"),
+            unit_mode=mode,
+        )
 
     def _init_from_current_dataset(self) -> None:
         file_stack = self.get_file_stack()
@@ -186,6 +339,7 @@ class KSpaceOperationWidget(OperationWidget):
             inner_potential=self.inner_potential_spin.value(),
             angle_offset_x=self.angle_offset_x_spin.value(),
             angle_offset_y=self.angle_offset_y_spin.value(),
+            crystal=self._build_crystal_context(),
         )
 
     def _default_photon_energy(

@@ -213,6 +213,11 @@ class Figure2D(QWidget):
         self._update_integration_overlays()
         self._overlay_scatter = None
         self._overlay_scatter_items: list[pg.ScatterPlotItem] = []
+        self._batch_fit_region: Optional[pg.LinearRegionItem] = None
+        self._batch_slice_region: Optional[pg.LinearRegionItem] = None
+        self._batch_range_callback = None
+        self._updating_batch_regions = False
+        self._batch_region_drag_pending = False
 
     # ------------------------------------------------------------------
     # Overlay helpers
@@ -270,6 +275,103 @@ class Figure2D(QWidget):
             self.ax_band.addItem(scatter)
             self._overlay_scatter_items.append(scatter)
 
+    def set_batch_fit_regions(
+        self,
+        fit_axis: str,
+        fit_range: tuple[float, float],
+        slice_range: tuple[float, float],
+        callback: Callable[
+            [tuple[float, float], tuple[float, float]], None
+        ] | None = None,
+    ) -> None:
+        """Show draggable fit and slice ranges on the main 2D image."""
+        self.clear_batch_fit_regions()
+        fit_axis = "y" if fit_axis == "y" else "x"
+        x_extent, y_extent = self._image_extent
+        fit_orientation = "horizontal" if fit_axis == "y" else "vertical"
+        slice_orientation = "vertical" if fit_axis == "y" else "horizontal"
+        fit_bounds = y_extent if fit_axis == "y" else x_extent
+        slice_bounds = x_extent if fit_axis == "y" else y_extent
+
+        self._batch_fit_region = self._make_batch_region(
+            fit_range,
+            orientation=fit_orientation,
+            bounds=fit_bounds,
+            color="#f28e2b",
+        )
+        self._batch_slice_region = self._make_batch_region(
+            slice_range,
+            orientation=slice_orientation,
+            bounds=slice_bounds,
+            color="#2f9ed1",
+        )
+        self._batch_range_callback = callback
+        self._batch_fit_region.sigRegionChanged.connect(self._emit_batch_regions_changed)
+        self._batch_slice_region.sigRegionChanged.connect(self._emit_batch_regions_changed)
+
+    def _make_batch_region(
+        self,
+        values: tuple[float, float],
+        *,
+        orientation: str,
+        bounds: tuple[float, float],
+        color: str,
+    ) -> pg.LinearRegionItem:
+        fill_color = pg.mkColor(color)
+        fill_color.setAlpha(18)
+        hover_color = pg.mkColor(color)
+        hover_color.setAlpha(35)
+        region = pg.LinearRegionItem(
+            values=tuple(sorted(values)),
+            orientation=orientation,
+            bounds=tuple(sorted(bounds)),
+            brush=pg.mkBrush(fill_color),
+            pen=pg.mkPen(color, width=2),
+            hoverBrush=pg.mkBrush(hover_color),
+            hoverPen=pg.mkPen(color, width=3),
+            movable=True,
+            swapMode="sort",
+        )
+        region.setZValue(30)
+        self.ax_band.addItem(region)
+        return region
+
+    def update_batch_fit_regions(
+        self,
+        fit_range: tuple[float, float],
+        slice_range: tuple[float, float],
+    ) -> None:
+        """Move existing range guides without rebuilding them."""
+        if self._batch_fit_region is None or self._batch_slice_region is None:
+            return
+        self._updating_batch_regions = True
+        try:
+            self._batch_fit_region.setRegion(tuple(sorted(fit_range)))
+            self._batch_slice_region.setRegion(tuple(sorted(slice_range)))
+        finally:
+            self._updating_batch_regions = False
+
+    def clear_batch_fit_regions(self) -> None:
+        """Remove directional batch-fit range guides."""
+        for region in (self._batch_fit_region, self._batch_slice_region):
+            if region is not None:
+                self.ax_band.removeItem(region)
+        self._batch_fit_region = None
+        self._batch_slice_region = None
+        self._batch_range_callback = None
+        self._batch_region_drag_pending = False
+
+    def _emit_batch_regions_changed(self) -> None:
+        if self._updating_batch_regions or self._batch_range_callback is None:
+            return
+        if self._batch_fit_region is None or self._batch_slice_region is None:
+            return
+        fit_range = tuple(sorted(float(value) for value in self._batch_fit_region.getRegion()))
+        slice_range = tuple(
+            sorted(float(value) for value in self._batch_slice_region.getRegion())
+        )
+        self._batch_range_callback(fit_range, slice_range)
+
     # ------------------------------------------------------------------
     # ROI helpers
     # ------------------------------------------------------------------
@@ -286,6 +388,8 @@ class Figure2D(QWidget):
             self._roi.add_listener(callback)
 
     def _roi_event_passthrough(self, event) -> bool:
+        if self._batch_region_event_passthrough(event):
+            return True
         if self._roi is None:
             return False
         etype = event.type()
@@ -293,6 +397,33 @@ class Figure2D(QWidget):
             return False
         scene_pos = self.view.mapToScene(event.pos())
         return self._roi.should_capture_event(scene_pos, event)
+
+    def _batch_region_event_passthrough(self, event) -> bool:
+        etype = event.type()
+        if etype not in (QEvent.MouseMove, QEvent.MouseButtonPress, QEvent.MouseButtonRelease):
+            return False
+        if self._batch_region_drag_pending and etype in (
+            QEvent.MouseMove,
+            QEvent.MouseButtonRelease,
+        ):
+            if etype == QEvent.MouseButtonRelease:
+                self._batch_region_drag_pending = False
+            return True
+        if etype == QEvent.MouseButtonPress and event.button() != Qt.LeftButton:
+            return False
+        scene_pos = self.view.mapToScene(event.pos())
+        for region in (self._batch_fit_region, self._batch_slice_region):
+            if region is None:
+                continue
+            for line in region.lines:
+                try:
+                    if line.shape().contains(line.mapFromScene(scene_pos)):
+                        if etype == QEvent.MouseButtonPress:
+                            self._batch_region_drag_pending = True
+                        return True
+                except (AttributeError, RuntimeError):
+                    continue
+        return False
 
     def set_roi_enabled(self, enabled: bool) -> None:
         if self._roi is None:

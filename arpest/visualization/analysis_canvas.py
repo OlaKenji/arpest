@@ -27,6 +27,8 @@ class CurveDisplayData:
     intensity_label: str = "Intensity"
     style: str = "solid"
     width: int = 2
+    opacity: float = 1.0
+    show_in_legend: bool = True
 
 
 class AnalysisCanvas(QWidget):
@@ -108,8 +110,11 @@ class AnalysisCanvas(QWidget):
                 pen_style = Qt.DotLine
             else:
                 pen_style = Qt.SolidLine
-            pen = pg.mkPen(curve.color or "#1f77b4", width=curve.width or 2, style=pen_style)
-            plot.plot(x, y, pen=pen, name=curve.label)
+            color = pg.mkColor(curve.color or "#1f77b4")
+            color.setAlphaF(min(1.0, max(0.0, float(curve.opacity))))
+            pen = pg.mkPen(color, width=curve.width or 2, style=pen_style)
+            name = curve.label if curve.show_in_legend else None
+            plot.plot(x, y, pen=pen, name=name)
 
         self._set_canvas_widget(plot)
 
@@ -138,6 +143,36 @@ class AnalysisCanvas(QWidget):
         setter = getattr(widget, "set_overlay_series", None)
         if callable(setter):
             setter(series)
+
+    def set_batch_fit_regions(
+        self,
+        fit_axis: str,
+        fit_range: tuple[float, float],
+        slice_range: tuple[float, float],
+        callback=None,
+    ) -> None:
+        """Show draggable batch-fit ranges on the current 2D figure."""
+        widget = self._current_widget
+        setter = getattr(widget, "set_batch_fit_regions", None)
+        if callable(setter):
+            setter(fit_axis, fit_range, slice_range, callback)
+
+    def update_batch_fit_regions(
+        self,
+        fit_range: tuple[float, float],
+        slice_range: tuple[float, float],
+    ) -> None:
+        """Synchronize the current 2D range guides from numeric controls."""
+        widget = self._current_widget
+        updater = getattr(widget, "update_batch_fit_regions", None)
+        if callable(updater):
+            updater(fit_range, slice_range)
+
+    def clear_batch_fit_regions(self) -> None:
+        widget = self._current_widget
+        clearer = getattr(widget, "clear_batch_fit_regions", None)
+        if callable(clearer):
+            clearer()
 
     # ------------------------------------------------------------------
     # Internal helpers

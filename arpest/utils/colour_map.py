@@ -1,5 +1,43 @@
+from __future__ import annotations
+
 import matplotlib.pyplot as plt
 import matplotlib.colors as mcolors
+
+
+_AVAILABLE_COLOUR_MAPS = [
+    "arpest",
+    "RdYlBu_r",
+    "terrain",
+    "binary",
+    "binary_r",
+] + sorted(
+    [
+        "RdBu_r",
+        "Spectral_r",
+        "bwr",
+        "coolwarm",
+        "twilight_shifted",
+        "twilight_shifted_r",
+        "PiYG",
+        "gist_ncar",
+        "gist_ncar_r",
+        "gist_stern",
+        "gnuplot2",
+        "hsv",
+        "hsv_r",
+        "magma",
+        "magma_r",
+        "seismic",
+        "seismic_r",
+        "turbo",
+        "turbo_r",
+    ]
+)
+
+
+def available_colour_maps() -> list[str]:
+    """Return the common colormap catalogue used by display controls."""
+    return list(_AVAILABLE_COLOUR_MAPS)
 
 def add_colour_map():
     colors = [
@@ -27,4 +65,4 @@ def add_colour_map():
 #    (0.75, "#E3CA52"),   # warm yellow
 #    (0.90, "#C4B454"),   # darker golden yellow
 #    (1.00, "#A38C00"),   # flattened top -> smoothest result
-#]    
+#]

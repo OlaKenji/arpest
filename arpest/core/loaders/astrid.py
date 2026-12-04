@@ -82,6 +82,7 @@ class AstridLoader(BaseLoader):
             slow_axes = self._read_slow_axes(infile)
             fast_axes = self._read_fast_axes(infile)
             raw = infile[self._DATA_PATH]
+            slow_axes = self._reconcile_slow_axes(infile, raw, slow_axes)
             self._validate_shape(raw, slow_axes, fast_axes)
 
             data, remaining_axes, loop_repetitions = self._read_intensity(raw, slow_axes)
@@ -145,6 +146,109 @@ class AstridLoader(BaseLoader):
             values = start + np.arange(int(length), dtype=float) * step
             axes.append(_SlowAxis(name=name, values=values, unit=unit))
         return axes
+
+    def _reconcile_slow_axes(
+        self,
+        infile: h5py.File,
+        raw: h5py.Dataset,
+        slow_axes: list[_SlowAxis],
+    ) -> list[_SlowAxis]:
+        """Fit planned slow-axis metadata to the records actually acquired.
+
+        SGM4 writes the requested axis lengths when a scan starts, but an
+        interrupted scan can contain fewer images.  ``TruePositions`` records
+        the points which were really acquired, so prefer it when it describes
+        a complete rectangular grid.  The nominal-axis fallback covers older
+        files without per-record positions.
+        """
+        if raw.ndim != 3:
+            return slow_axes
+
+        actual_records = raw.shape[0]
+        planned_records = int(
+            np.prod([len(axis.values) for axis in slow_axes], dtype=np.int64)
+        )
+        if actual_records == planned_records or actual_records < 1:
+            return slow_axes
+
+        # More records than the declared grid cannot be explained by a scan
+        # that merely stopped early.
+        if actual_records > planned_records:
+            return slow_axes
+
+        positions = infile.get(f"{self._SCAN_PATH}/TruePositions")
+        if positions is not None:
+            try:
+                recorded = np.asarray(positions[()], dtype=float)
+            except (TypeError, ValueError):
+                recorded = np.empty((0, 0), dtype=float)
+            reconciled = self._axes_from_positions(
+                slow_axes, recorded, actual_records
+            )
+            if reconciled is not None:
+                return reconciled
+
+        # Older SGM4 files may not have TruePositions.  A stopped flattened
+        # scan is still rectangular if all faster dimensions were completed.
+        lengths = [len(axis.values) for axis in slow_axes]
+        faster_product = 1
+        candidate_lengths: Optional[list[int]] = None
+        for index, length in enumerate(lengths):
+            if actual_records % faster_product == 0:
+                acquired = actual_records // faster_product
+                if 1 <= acquired <= length:
+                    candidate_lengths = lengths[:index] + [acquired]
+                    candidate_lengths.extend([1] * (len(lengths) - index - 1))
+            faster_product *= length
+
+        if candidate_lengths is None:
+            return slow_axes
+
+        return [
+            _SlowAxis(axis.name, axis.values[:length], axis.unit)
+            for axis, length in zip(slow_axes, candidate_lengths)
+        ]
+
+    @staticmethod
+    def _axes_from_positions(
+        slow_axes: list[_SlowAxis],
+        positions: NDArray[np.floating],
+        record_count: int,
+    ) -> Optional[list[_SlowAxis]]:
+        """Return axes when per-record positions form a rectangular grid."""
+        if len(slow_axes) == 1 and positions.ndim == 1:
+            positions = positions.reshape(-1, 1)
+        if positions.shape != (record_count, len(slow_axes)):
+            return None
+        if not np.all(np.isfinite(positions)):
+            return None
+
+        acquired_values: list[NDArray[np.floating]] = []
+        for column in range(positions.shape[1]):
+            _, first_indices = np.unique(positions[:, column], return_index=True)
+            values = positions[np.sort(first_indices), column]
+            acquired_values.append(values.astype(float, copy=False))
+
+        acquired_records = int(
+            np.prod([len(values) for values in acquired_values], dtype=np.int64)
+        )
+        if acquired_records != record_count:
+            return None
+
+        # The first slow axis varies fastest in TransformedData.
+        stride = 1
+        for column, values in enumerate(acquired_values):
+            indices = (np.arange(record_count) // stride) % len(values)
+            if not np.allclose(
+                positions[:, column], values[indices], rtol=1e-9, atol=1e-9
+            ):
+                return None
+            stride *= len(values)
+
+        return [
+            _SlowAxis(axis.name, values, axis.unit)
+            for axis, values in zip(slow_axes, acquired_values)
+        ]
 
     def _read_fast_axes(self, infile: h5py.File) -> list[_SlowAxis]:
         group = infile[self._SCAN_PATH]
@@ -321,10 +425,12 @@ class AstridLoader(BaseLoader):
         if self._is_spatial_axis(name):
             direction = name[-1].upper() if name[-1:].lower() in {"x", "y", "z"} else ""
             unit = axis.unit.replace("um", "µm") if axis.unit else "µm"
+            prefix = name[:-1].strip()
+            label = "Sample" if prefix.lower() == "fsam" else prefix
             return Axis(
                 axis.values,
                 AxisType.POSITION,
-                f"Sample {direction} position".strip(),
+                f"{label} {direction} position".strip(),
                 unit,
             )
         return Axis(axis.values, AxisType.GENERIC, name, axis.unit)
@@ -467,7 +573,11 @@ class AstridLoader(BaseLoader):
     @staticmethod
     def _is_spatial_axis(name: str) -> bool:
         lower = name.strip().lower()
-        return lower.startswith("fsam") and lower[-1:] in {"x", "y", "z"}
+        return lower[:-1] in {"fsam", "cap"} and lower[-1:] in {
+            "x",
+            "y",
+            "z",
+        }
 
     @staticmethod
     def _decode(value) -> str:

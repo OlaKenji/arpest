@@ -3,7 +3,10 @@ Launcher script for ARpest.
 
 This can be run from anywhere: python run.py
 """
-
+#Fermi level fit quality check
+#curvature and background options, crop data, modify axes, are not wide as the panel under operations
+#sometimes, you want to operate on the cuts of a fermi surface, i.e. the captured figures
+# draw brillion zone boundaries
 import sys
 from pathlib import Path
 
